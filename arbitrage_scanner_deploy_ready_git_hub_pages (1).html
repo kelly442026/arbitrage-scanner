@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Arbitrage Scanner PRO MAX</title>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:"Times New Roman",serif;background:#fff;color:#000}
+.container{max-width:1500px;margin:auto;padding:20px}
+.header{position:sticky;top:0;background:#fff;border-bottom:1px solid #ddd;padding:15px;display:flex;justify-content:space-between;z-index:1000}
+.title{font-size:26px;font-weight:bold}
+.btn{padding:10px 15px;border:1px solid #ccc;background:#f5f5f5;cursor:pointer;border-radius:6px}
+.table-wrapper{overflow:auto;margin-top:20px;border:1px solid #ddd;border-radius:8px}
+table{width:100%;border-collapse:collapse}
+thead{position:sticky;top:60px;background:#fafafa}
+th,td{padding:14px;border-bottom:1px solid #eee}
+th{font-size:13px}
+td{font-size:15px}
+tr:hover{background:#f9f9f9}
+.pos{color:green;font-weight:bold}
+.neg{color:red;font-weight:bold}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const {useState,useEffect} = React;
+
+// ===== ADVANCED SETTINGS =====
+const SETTINGS = {
+  minNetProfit: 0.3,
+  tradeSize: 100,
+  maxSlippage: 0.002,
+  minLiquidity: 10000,
+  scanInterval: 30000
+};
+
+// ===== FEE MODEL =====
+const FEES = {
+  cex: 0.001,
+  dex: 0.003,
+  transfer: 0.002,
+  slippage: 0.001
+};
+
+// ===== WEBSOCKET (BINANCE LIVE) =====
+let ws;
+function startWS(update){
+  ws = new WebSocket("wss://stream.binance.com:9443/ws/!ticker@arr");
+  ws.onmessage = (event)=>{
+    const data = JSON.parse(event.data);
+    const prices={};
+    data.forEach(i=>{
+      if(i.s.endsWith("USDT")){
+        prices[i.s.replace("USDT","")] = +i.c;
+      }
+    });
+    update(prices);
+  }
+}
+
+// ===== DEX FETCH =====
+async function fetchDEX(symbol){
+  const r=await fetch(`https://api.dexscreener.com/latest/dex/search?q=${symbol}`);
+  const d=await r.json();
+  return (d.pairs||[])
+    .filter(p=>p.liquidity?.usd > SETTINGS.minLiquidity)
+    .reduce((acc,p)=>{
+      if(p.priceUsd) acc[p.dexId]=+p.priceUsd;
+      return acc;
+    },{});
+}
+
+function App(){
+  const [prices,setPrices]=useState({});
+  const [opps,setOpps]=useState([]);
+
+  useEffect(()=>{
+    startWS(updatePrices);
+    const interval=setInterval(scanDEX,SETTINGS.scanInterval);
+    return ()=>clearInterval(interval);
+  },[]);
+
+  function updatePrices(p){
+    setPrices(prev=>({...prev,...Object.fromEntries(
+      Object.entries(p).map(([c,v])=>[c,{...(prev[c]||{}),binance:v}])
+    )}));
+  }
+
+  async function scanDEX(){
+    const coins = Object.keys(prices).slice(0,30);
+
+    for(const coin of coins){
+      try{
+        const dexData = await fetchDEX(coin);
+        setPrices(prev=>({
+          ...prev,
+          [coin]:{...(prev[coin]||{}),...dexData}
+        }));
+      }catch{}
+    }
+
+    buildOpps();
+  }
+
+  function calcNet(buy,sell,type){
+    let fees=0;
+    if(type==="cex") fees = FEES.cex*2 + FEES.transfer;
+    else if(type==="dex") fees = FEES.dex*2 + FEES.slippage;
+    else fees = FEES.cex + FEES.dex + FEES.transfer + FEES.slippage;
+
+    return ((sell-buy)/buy - fees)*100;
+  }
+
+  function buildOpps(){
+    const arr=[];
+
+    for(const coin in prices){
+      const ex = Object.entries(prices[coin]);
+      if(ex.length<2) continue;
+
+      for(let i=0;i<ex.length;i++){
+        for(let j=0;j<ex.length;j++){
+          if(i===j) continue;
+
+          const [bEx,bP]=ex[i];
+          const [sEx,sP]=ex[j];
+
+          const type = (!bEx.includes("binance") && !sEx.includes("binance"))
+            ? "dex"
+            : (bEx.includes("binance") && sEx.includes("binance"))
+            ? "cex"
+            : "mixed";
+
+          const net = calcNet(bP,sP,type);
+
+          if(net > SETTINGS.minNetProfit){
+            arr.push({coin,bEx,sEx,net});
+          }
+        }
+      }
+    }
+
+    arr.sort((a,b)=>b.net-a.net);
+    setOpps(arr.slice(0,100));
+  }
+
+  return(
+    <div>
+      <div className="header">
+        <div className="title">Arbitrage PRO MAX (Live + Liquidity Filter)</div>
+      </div>
+
+      <div className="container">
+        <div className="table-wrapper">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Coin</th>
+                <th>Buy</th>
+                <th>Sell</th>
+                <th>Net %</th>
+              </tr>
+            </thead>
+            <tbody>
+              {opps.map((o,i)=>(
+                <tr key={i}>
+                  <td>{i+1}</td>
+                  <td><b>{o.coin}</b></td>
+                  <td>{o.bEx}</td>
+                  <td>{o.sEx}</td>
+                  <td className={o.net>0?"pos":"neg"}>{o.net.toFixed(2)}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
